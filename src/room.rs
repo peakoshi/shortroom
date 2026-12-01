@@ -42,6 +42,7 @@ const DELIVER_QUEUE: usize = 512;
 const EVENT_QUEUE: usize = 1024;
 const MAX_QUEUED_REQUESTS: usize = 256;
 const MAX_QUEUED_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GUEST_EVENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_QUEUED_REFUSALS: usize = 128;
 const CONTROL_QUEUE: usize = 128;
 const FALLBACK_QUEUE: usize = 256;
@@ -179,7 +180,9 @@ pub enum JoinError {
     #[error("could not reach the host")]
     Unreachable,
     #[error("{0}")]
-    Refused(Refusal, Box<Compat>),
+    Refused(#[source] Refusal, Box<Compat>),
+    #[error("join request exceeds the maximum Hello frame size")]
+    HelloTooLarge,
     #[error("connection to host broke while joining")]
     Broken,
     #[error("node stopped")]
@@ -333,12 +336,12 @@ impl<T> BoundedQueue<T> {
         }
     }
 
-    fn try_push(&self, item: T) -> bool {
+    fn try_push_with(&self, item: impl FnOnce() -> T) -> bool {
         let mut queue = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if queue.len() >= self.cap {
             return false;
         }
-        queue.push_back(item);
+        queue.push_back(item());
         self.ready.notify_one();
         true
     }
@@ -435,6 +438,22 @@ struct HostEventQueue {
 impl HostEventQueue {
     fn push_membership(&self, event: HostEvent, counts: &Counts) {
         let mut queue = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let HostEvent::Left { slot, .. } = event {
+            let HostEventQueueInner {
+                items,
+                request_count,
+                request_bytes,
+                ..
+            } = &mut *queue;
+            items.retain(|(event, bytes)| {
+                if matches!(event, HostEvent::Request { request, .. } if request.slot == slot) {
+                    *request_count -= 1;
+                    *request_bytes -= *bytes;
+                    return false;
+                }
+                true
+            });
+        }
         if queue.items.len() >= EVENT_QUEUE && !queue.evict_refusal() {
             Counts::bump(&counts.events_dropped);
             return;
@@ -513,14 +532,16 @@ impl HostEventQueue {
 
 #[derive(Default)]
 struct GuestEventQueueInner {
-    items: VecDeque<GuestEvent>,
+    items: VecDeque<(GuestEvent, usize)>,
+    bytes: usize,
     terminal: Option<End>,
     terminal_delivered: bool,
 }
 
 impl GuestEventQueueInner {
     fn pop(&mut self) -> Option<GuestEvent> {
-        if let Some(event) = self.items.pop_front() {
+        if let Some((event, bytes)) = self.items.pop_front() {
+            self.bytes -= bytes;
             return Some(event);
         }
         if let Some(end) = self.terminal.take() {
@@ -540,10 +561,13 @@ struct GuestEventQueue {
 }
 
 impl GuestEventQueue {
-    fn push(&self, event: GuestEvent, counts: &Counts) {
+    fn push(&self, event: GuestEvent, frame_bytes: usize, counts: &Counts) {
         let mut queue = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if queue.items.len() < EVENT_QUEUE {
-            queue.items.push_back(event);
+        if queue.items.len() < EVENT_QUEUE
+            && queue.bytes.saturating_add(frame_bytes) <= MAX_GUEST_EVENT_BYTES
+        {
+            queue.bytes += frame_bytes;
+            queue.items.push_back((event, frame_bytes));
             self.ready.notify_one();
         } else {
             Counts::bump(&counts.events_dropped);
@@ -905,13 +929,13 @@ impl Node {
             options.addrs.iter().copied().map(iroh::TransportAddr::Ip),
         );
         let proof = control::hex(&code.proof(&self.inner.id));
-        let hello_bytes = control::encode_message(&Message::Hello {
+        let hello_bytes = control::encode_hello(&Message::Hello {
             proto: hello.proto,
             compat: hello.compat.clone(),
             name: clean_name(&hello.name),
             proof,
         })
-        .ok_or(JoinError::Broken)?;
+        .ok_or(JoinError::HelloTooLarge)?;
 
         let endpoint = self.inner.endpoint.clone();
         let alpn = self.inner.alpn.clone();
@@ -934,6 +958,10 @@ impl Node {
         if !(HOST_SLOT + 1..=MAX_SLOTS).contains(&slot) {
             connection.close(close::INVALID.into(), b"invalid slot");
             return Err(JoinError::Broken);
+        }
+        if let Some(refusal) = hello.compat.refusal(&compat) {
+            connection.close(close::INVALID.into(), b"incompatible welcome");
+            return Err(JoinError::Refused(refusal, Box::new(compat)));
         }
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (fallback_tx, fallback_rx) = mpsc::channel(FALLBACK_QUEUE);
@@ -1039,7 +1067,7 @@ async fn join_handshake(
     let connection = dial(&endpoint, &alpn, address, deadline).await?;
     let opened = tokio::time::timeout_at(deadline.into(), async {
         let (mut send, mut recv) = connection.open_bi().await.map_err(|_| JoinError::Broken)?;
-        control::write(&mut send, &Frame::Encoded(hello_bytes))
+        control::write(&mut send, Frame::Encoded(hello_bytes))
             .await
             .map_err(|_| JoinError::Broken)?;
         let (first, _) = control::read(&mut recv)
@@ -1249,14 +1277,12 @@ impl HostShared {
         if proto != control::PROTOCOL {
             return Err(Refusal::Protocol);
         }
-        if !control::unhex(&proof).is_some_and(|proof| self.code.verify(&peer, &proof)) {
+        if !control::unhex_exact::<32>(&proof).is_some_and(|proof| self.code.verify(&peer, &proof))
+        {
             return Err(Refusal::Secret);
         }
-        if let Some(field) = self.compat.unverified(&compat) {
-            return Err(Refusal::Unverified(field));
-        }
-        if let Some(field) = self.compat.mismatch(&compat) {
-            return Err(Refusal::Version(field));
+        if let Some(refusal) = self.compat.refusal(&compat) {
+            return Err(refusal);
         }
 
         let mut state = self.lock();
@@ -1380,12 +1406,11 @@ impl HostShared {
 
         let mut sent = false;
         if from != HOST_SLOT && (dst == HOST_SLOT || dst == BROADCAST) {
-            let datagram = Datagram {
+            if self.deliver.try_push_with(|| Datagram {
                 src,
                 dst,
                 payload: payload.to_vec(),
-            };
-            if self.deliver.try_push(datagram) {
+            }) {
                 self.counts.delivered.fetch_add(1, Ordering::Relaxed);
             } else {
                 self.counts.drop_for(&self.counts.deliver_full);
@@ -1469,7 +1494,7 @@ async fn serve_guest(
             };
             // Bound the entire refusal write + linger so a stalled peer cannot hold a permit.
             let _ = tokio::time::timeout(LINGER, async {
-                let _ = control::write(&mut send, &Frame::Message(message)).await;
+                let _ = control::write(&mut send, Frame::Message(message)).await;
                 let _ = send.finish();
                 let _ = connection.closed().await;
             })
@@ -1492,7 +1517,7 @@ async fn serve_guest(
     };
     let welcomed = tokio::time::timeout(
         HELLO_LIMIT,
-        control::write(&mut send, &Frame::Message(welcome)),
+        control::write(&mut send, Frame::Message(welcome)),
     )
     .await;
     if matches!(welcomed, Ok(Ok(()))) {
@@ -1529,15 +1554,16 @@ async fn read_guest(
         match control::read(&mut recv).await {
             Ok((Frame::Datagram(bytes), _)) => shared.route(slot, Some(generation), &bytes),
             Ok((Frame::Message(Message::Request { id, body }), frame_bytes)) => {
-                let current = {
+                let queued = {
                     let state = shared.lock();
-                    state
+                    if state
                         .members
                         .get(&slot)
-                        .is_some_and(|member| member.generation == generation)
-                };
-                if current {
-                    let queued = shared.events.try_push_request(
+                        .is_none_or(|member| member.generation != generation)
+                    {
+                        continue;
+                    }
+                    shared.events.try_push_request(
                         HostEvent::Request {
                             request: RequestToken {
                                 owner: Arc::downgrade(shared),
@@ -1548,12 +1574,11 @@ async fn read_guest(
                             body,
                         },
                         frame_bytes,
-                    );
-                    if !queued
-                        && let Some(busy) = control::encode_message(&Message::RequestBusy { id })
-                    {
-                        let _ = control.try_send(Frame::Encoded(busy));
-                    }
+                    )
+                };
+                if !queued && let Some(busy) = control::encode_message(&Message::RequestBusy { id })
+                {
+                    let _ = control.try_send(Frame::Encoded(busy));
                 }
             }
             Ok((Frame::Message(_) | Frame::Encoded(_), _)) | Err(FrameError::Invalid) => {
@@ -1584,14 +1609,14 @@ async fn write_host_frames(
                 }
                 let latest = roster.borrow_and_update().clone();
                 if let Some(bytes) = latest
-                    && control::write(&mut send, &Frame::Encoded(bytes)).await.is_err()
+                    && control::write(&mut send, Frame::Encoded(bytes)).await.is_err()
                 {
                     return;
                 }
             }
             frame = control.recv() => {
                 let Some(frame) = frame else { return; };
-                if control::write(&mut send, &frame).await.is_err() {
+                if control::write(&mut send, frame).await.is_err() {
                     return;
                 }
             }
@@ -1600,7 +1625,7 @@ async fn write_host_frames(
                     fallback_open = false;
                     continue;
                 };
-                if control::write(&mut send, &frame).await.is_err() {
+                if control::write(&mut send, frame).await.is_err() {
                     return;
                 }
             }
@@ -1619,7 +1644,7 @@ async fn write_guest_frames(
             biased;
             frame = control.recv() => {
                 let Some(frame) = frame else { return; };
-                if control::write(&mut send, &frame).await.is_err() {
+                if control::write(&mut send, frame).await.is_err() {
                     return;
                 }
             }
@@ -1628,7 +1653,7 @@ async fn write_guest_frames(
                     fallback_open = false;
                     continue;
                 };
-                if control::write(&mut send, &frame).await.is_err() {
+                if control::write(&mut send, frame).await.is_err() {
                     return;
                 }
             }
@@ -1742,7 +1767,7 @@ impl HostRoom {
     /// frame exceeds [`control::MAX_JSON`] or no recipient could accept it.
     #[must_use]
     pub fn notify(&self, slot: u8, body: &serde_json::Value) -> bool {
-        let Some(encoded) = control::encode_message(&Message::Notice { body: body.clone() }) else {
+        let Some(encoded) = control::encode_notice(body) else {
             return false;
         };
         let state = self.shared.lock();
@@ -1935,12 +1960,11 @@ impl GuestShared {
             self.counts.drop_for(&self.counts.unroutable);
             return;
         }
-        let datagram = Datagram {
+        if self.deliver.try_push_with(|| Datagram {
             src,
             dst,
             payload: payload.to_vec(),
-        };
-        if self.deliver.try_push(datagram) {
+        }) {
             self.counts.delivered.fetch_add(1, Ordering::Relaxed);
         } else {
             self.counts.drop_for(&self.counts.deliver_full);
@@ -1981,7 +2005,7 @@ async fn run_guest(
         loop {
             match control::read(&mut recv).await {
                 Ok((Frame::Datagram(bytes), _)) => shared.accept(&bytes),
-                Ok((Frame::Message(Message::Roster { members }), _)) => {
+                Ok((Frame::Message(Message::Roster { members }), frame_bytes)) => {
                     shared
                         .roster
                         .lock()
@@ -1989,7 +2013,7 @@ async fn run_guest(
                         .clone_from(&members);
                     shared
                         .events
-                        .push(GuestEvent::Roster(members), &shared.counts);
+                        .push(GuestEvent::Roster(members), frame_bytes, &shared.counts);
                 }
                 Ok((Frame::Message(Message::Reply { id, body }), _)) => {
                     if let Some(waiting) = shared
@@ -2011,8 +2035,10 @@ async fn run_guest(
                         let _ = waiting.try_send(Err(Error::Request("host is busy".into())));
                     }
                 }
-                Ok((Frame::Message(Message::Notice { body }), _)) => {
-                    shared.events.push(GuestEvent::Notice(body), &shared.counts);
+                Ok((Frame::Message(Message::Notice { body }), frame_bytes)) => {
+                    shared
+                        .events
+                        .push(GuestEvent::Notice(body), frame_bytes, &shared.counts);
                 }
                 Ok((Frame::Message(Message::Kick { reason }), _)) => {
                     shared.end(End::Kicked(reason));
@@ -2178,20 +2204,23 @@ impl GuestRoom {
             if ended.is_some() {
                 return Err(Error::Stopped);
             }
-            self.shared
+            let mut pending = self
+                .shared
                 .pending
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(id, reply);
-        }
-        if self
-            .shared
-            .control
-            .try_send(Frame::Encoded(encoded))
-            .is_err()
-        {
-            self.forget(id);
-            return Err(Error::Request("control queue full".into()));
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.len() >= MAX_QUEUED_REQUESTS {
+                return Err(Error::Request("too many pending requests".into()));
+            }
+            match self.shared.control.try_send(Frame::Encoded(encoded)) {
+                Ok(()) => {
+                    pending.insert(id, reply);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(Error::Stopped),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    return Err(Error::Request("control queue full".into()));
+                }
+            }
         }
         let result = answer.recv_timeout(timeout);
         self.forget(id);
@@ -2234,5 +2263,68 @@ impl Drop for GuestRoom {
     fn drop(&mut self) {
         self.shared.end(End::Left);
         self.shared.connection.close(close::BYE.into(), b"bye");
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn departure_releases_queued_requests_for_the_retired_slot() -> Result<(), String> {
+        let events = HostEventQueue::default();
+        let counts = Counts::default();
+        let request = |slot| HostEvent::Request {
+            request: RequestToken {
+                owner: std::sync::Weak::new(),
+                slot,
+                generation: 1,
+                id: 1,
+            },
+            body: serde_json::Value::Null,
+        };
+        assert!(events.try_push_request(request(3), 1));
+        assert!(events.try_push_request(request(2), MAX_QUEUED_REQUEST_BYTES - 1));
+        assert!(!events.try_push_request(request(3), 1));
+
+        events.push_membership(
+            HostEvent::Left {
+                slot: 2,
+                peer: [0; 32],
+            },
+            &counts,
+        );
+        assert!(events.try_push_request(request(3), MAX_QUEUED_REQUEST_BYTES - 1));
+        for slot in [Some(3), None, Some(3)] {
+            match (slot, events.try_pop()) {
+                (Some(slot), Some(HostEvent::Request { request, .. })) => {
+                    assert_eq!(request.slot, slot);
+                }
+                (None, Some(HostEvent::Left { slot: 2, .. })) => {}
+                outcome => return Err(format!("unexpected queue item {outcome:?}")),
+            }
+        }
+        assert!(events.try_pop().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guest_event_bytes_are_reclaimed_and_terminal_is_reserved() {
+        let events = GuestEventQueue::default();
+        let counts = Counts::default();
+        let notice = || GuestEvent::Notice(serde_json::Value::Null);
+        events.push(notice(), MAX_GUEST_EVENT_BYTES, &counts);
+        events.push(notice(), 1, &counts);
+        assert_eq!(counts.snapshot().events_dropped, 1);
+        assert!(matches!(events.try_pop(), Some(GuestEvent::Notice(_))));
+        assert!(events.try_pop().is_none());
+        events.push(notice(), MAX_GUEST_EVENT_BYTES, &counts);
+        events.push_terminal(End::HostClosed);
+        assert!(matches!(events.try_pop(), Some(GuestEvent::Notice(_))));
+        assert!(matches!(
+            events.try_pop(),
+            Some(GuestEvent::Ended(End::HostClosed))
+        ));
+        assert!(events.try_pop().is_none());
     }
 }

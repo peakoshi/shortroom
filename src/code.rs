@@ -26,6 +26,7 @@ pub const SHORT_ROUNDS: u32 = 1_000_000;
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const GROUP: usize = 4;
 const CODE_BYTES: usize = PEER_ID_LEN + SECRET_LEN + 2;
+const CODE_SYMBOLS: usize = (CODE_BYTES * 8).div_ceil(5);
 const SALT: &[u8] = b"shortroom short code v1";
 const SIGN_LABEL: &[u8] = b"sign";
 const SEAL_LABEL: &[u8] = b"seal";
@@ -153,8 +154,8 @@ impl RoomCode {
     #[must_use]
     pub fn encode(&self) -> String {
         let raw = self.bytes();
-        let sym_len = (CODE_BYTES * 8).div_ceil(5);
-        let mut text = String::with_capacity(PREFIX.len() + sym_len + sym_len.div_ceil(GROUP));
+        let mut text =
+            String::with_capacity(PREFIX.len() + CODE_SYMBOLS + CODE_SYMBOLS.div_ceil(GROUP));
         text.push_str(PREFIX);
         let mut buffer = 0_u32;
         let mut bits = 0_u32;
@@ -489,7 +490,8 @@ fn is_dash(character: char) -> bool {
 fn exact_short_code(text: &str) -> Option<ShortCode> {
     let mut symbols = [0_u8; SHORT_SYMBOLS];
     let mut count = 0_usize;
-    for character in text.chars().filter(char::is_ascii_alphanumeric) {
+    let text = text.trim_matches(|c: char| !c.is_alphanumeric());
+    for character in text.chars().filter(|&c| !c.is_whitespace() && !is_dash(c)) {
         *symbols.get_mut(count)? = symbol_value(character)?;
         count += 1;
     }
@@ -497,22 +499,39 @@ fn exact_short_code(text: &str) -> Option<ShortCode> {
 }
 
 fn room_code_in(text: &str) -> Option<RoomCode> {
-    let length = PREFIX.len() + (CODE_BYTES * 8).div_ceil(5);
-    let upper = text.to_ascii_uppercase();
-    upper.match_indices(PREFIX).find_map(|(start, _)| {
-        let mut kept = String::with_capacity(length);
-        for character in text.get(start..)?.chars() {
-            match character {
-                c if c.is_ascii_alphanumeric() => kept.push(c),
-                c if c.is_whitespace() || is_dash(c) => {}
-                _ => break,
+    let bytes = text.as_bytes();
+    bytes
+        .windows(PREFIX.len())
+        .enumerate()
+        .find_map(|(start, prefix)| {
+            if !prefix.eq_ignore_ascii_case(PREFIX.as_bytes())
+                || text
+                    .get(..start)?
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+            {
+                return None;
             }
-            if kept.len() == length {
-                break;
+            let mut rest = text.get(start + PREFIX.len()..)?.chars();
+            let mut symbols = [0_u8; CODE_SYMBOLS];
+            for symbol in &mut symbols {
+                let c = rest.find(|&c| !c.is_whitespace() && !is_dash(c))?;
+                if !c.is_ascii_alphanumeric() {
+                    return None;
+                }
+                *symbol = u8::try_from(c).ok()?;
             }
-        }
-        RoomCode::decode(&kept).ok()
-    })
+            if rest.next().is_some_and(|c| {
+                c.is_alphanumeric()
+                    || (is_dash(c) && rest.next().is_some_and(char::is_alphanumeric))
+            }) {
+                return None;
+            }
+            let encoded = std::str::from_utf8(&symbols).ok()?;
+            let raw = base32_decode_exact::<CODE_BYTES>(encoded).ok()?;
+            RoomCode::from_bytes(&raw).ok()
+        })
 }
 
 fn short_code_in(text: &str) -> Option<ShortCode> {
@@ -678,6 +697,7 @@ mod tests {
         for pasted in [
             "K7M-2QX",
             "k7m 2qx",
+            "k7m\n2qx",
             "k7m2qx",
             "\"K7M-2QX\"",
             "`k7m-2qx`",
@@ -709,9 +729,21 @@ mod tests {
             "K7M-2Q",
             "my code is soon",
             "SR1-0000",
+            "K7M/2QX",
+            "K7M\u{200b}2QX",
         ] {
             assert_eq!(find_code(nothing), None, "{nothing:?}");
         }
+    }
+
+    #[test]
+    fn a_full_code_must_be_a_complete_token() {
+        let full = sample_code().encode();
+        assert_eq!(find_code(&format!("x{full}")), None);
+        assert_eq!(find_code(&format!("é{full}")), None);
+        assert_eq!(find_code(&format!("{full}0")), None);
+        assert_eq!(find_code(&format!("{full}-0123")), None);
+        assert_eq!(find_code(&format!("[{full}]")), Some(full));
     }
 
     #[test]

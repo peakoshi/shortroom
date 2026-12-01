@@ -99,8 +99,7 @@ pub fn peer_text(id: &PeerId) -> String {
 /// Parse a 64-character hex [`PeerId`] and check that it is a valid Ed25519 public key.
 #[must_use]
 pub fn parse_peer(text: &str) -> Option<PeerId> {
-    let bytes = control::unhex(text.trim())?;
-    let id: PeerId = bytes.try_into().ok()?;
+    let id = control::unhex_exact(text.trim())?;
     iroh::EndpointId::from_bytes(&id).ok()?;
     Some(id)
 }

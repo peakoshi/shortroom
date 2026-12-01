@@ -82,8 +82,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **Host authentication:** `RoomCode` carries the host's 32-byte Ed25519 iroh endpoint id and a fresh 128-bit room secret, protected by CRC-16/CCITT-FALSE against typos.
 - **Admission proof:** Guests send `HMAC-SHA256(secret, "shortroom proof v1" || host_id || guest_id)` over TLS-authenticated QUIC, verified in constant time. The secret is never sent on the wire.
-- **Short codes:** Six Crockford base32 symbols provide 30 bits of entropy stretched with 1,000,000 rounds of PBKDF2-HMAC-SHA256 using a fixed domain salt, and each publication derives a unique ChaCha20-Poly1305 key via HKDF-SHA256 with a fresh 256-bit salt. Relays store only a public key and ciphertext rather than plaintext, which prevents casual scraping, but the 30-bit fixed-salt space (~2³⁰ × 10⁶ PBKDF2-HMAC-SHA256 evaluations) can be precomputed once in roughly a GPU-day by a motivated observer who collects pkarr keys. Anyone who holds a short code can also derive its record signing key. Treat short codes as convenient invite codes backed by host admission controls (`set_open(false)`, `kick`, `Compat`), and share full `RoomCode` values (`SR1-...`, 128-bit secret) when stronger link confidentiality is required.
+- **Short codes:** Six Crockford base32 symbols provide 30 bits of entropy. PBKDF2-HMAC-SHA256 derives record keys using 1,000,000 rounds and a fixed domain salt. HKDF-SHA256 derives a unique ChaCha20-Poly1305 key for each publication using a fresh 256-bit salt. Relays store a public key and ciphertext. The fixed salt permits precomputation across publications, and anyone holding a short code can derive its record signing key. Use full `RoomCode` values (`SR1-...`, 128-bit secret) when invite confidentiality matters.
 - **Datagram authentication:** Every routed datagram's source slot is checked against the QUIC connection it arrived on; spoofed headers are dropped and counted.
+- **Requests:** Tokens are scoped to the connection that issued them. Disconnects discard queued requests for that connection. Applications that retry operations after a timeout should make those operations idempotent.
+- **Guest events:** Queued rosters and notices share a 4 MiB wire-payload budget. Guest counts record dropped events. The terminal event has a reserved slot.
 
 ## Testing
 

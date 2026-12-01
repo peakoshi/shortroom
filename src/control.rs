@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::io;
 
 use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
@@ -122,9 +123,20 @@ impl Compat {
     /// First field that prevents `self` and `other` from matching.
     #[must_use]
     pub fn mismatch(&self, other: &Self) -> Option<String> {
-        if let Some(field) = self.unverified(other) {
-            return Some(field);
+        match self.refusal(other) {
+            Some(Refusal::Version(field) | Refusal::Unverified(field)) => Some(field),
+            _ => None,
         }
+    }
+
+    pub(crate) fn refusal(&self, other: &Self) -> Option<Refusal> {
+        if let Some(field) = self.unverified(other) {
+            return Some(Refusal::Unverified(field));
+        }
+        self.verified_mismatch(other).map(Refusal::Version)
+    }
+
+    fn verified_mismatch(&self, other: &Self) -> Option<String> {
         if self.app != other.app {
             return Some("app".to_owned());
         }
@@ -272,15 +284,59 @@ fn length_ok(kind: u8, len: usize) -> bool {
 
 /// Serialize and frame a JSON control message, enforcing [`MAX_JSON`] before enqueueing.
 pub(crate) fn encode_message(message: &Message) -> Option<Bytes> {
+    encode_json(message, MAX_JSON)
+}
+
+pub(crate) fn encode_hello(message: &Message) -> Option<Bytes> {
+    encode_json(message, MAX_HELLO_JSON)
+}
+
+pub(crate) fn encode_notice(body: &serde_json::Value) -> Option<Bytes> {
+    #[derive(Serialize)]
+    #[serde(tag = "t", rename = "notice")]
+    struct Notice<'a> {
+        body: &'a serde_json::Value,
+    }
+
+    encode_json(&Notice { body }, MAX_JSON)
+}
+
+fn encode_json(value: &impl Serialize, max_json: usize) -> Option<Bytes> {
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(&[KIND_JSON, 0, 0, 0, 0]);
-    serde_json::to_writer(&mut out, message).ok()?;
+    serde_json::to_writer(
+        JsonBuffer {
+            bytes: &mut out,
+            limit: max_json + 5,
+        },
+        value,
+    )
+    .ok()?;
     let len = out.len() - 5;
     if !length_ok(KIND_JSON, len) {
         return None;
     }
     out[1..5].copy_from_slice(&u32::try_from(len).ok()?.to_be_bytes());
     Some(Bytes::from(out))
+}
+
+struct JsonBuffer<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for JsonBuffer<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -346,7 +402,7 @@ pub(crate) async fn read(recv: &mut RecvStream) -> Result<(Frame, usize), FrameE
     read_limited(recv, MAX_JSON).await
 }
 
-pub(crate) async fn write(send: &mut SendStream, frame: &Frame) -> Result<(), FrameError> {
+pub(crate) async fn write(send: &mut SendStream, frame: Frame) -> Result<(), FrameError> {
     match frame {
         Frame::Datagram(bytes) => {
             if !length_ok(KIND_DATAGRAM, bytes.len()) {
@@ -359,12 +415,19 @@ pub(crate) async fn write(send: &mut SendStream, frame: &Frame) -> Result<(), Fr
             send.write_all(&head)
                 .await
                 .map_err(|_| FrameError::Closed)?;
-            send.write_all(bytes).await.map_err(|_| FrameError::Closed)
+            send.write_chunk(bytes)
+                .await
+                .map_err(|_| FrameError::Closed)
         }
-        Frame::Encoded(bytes) => send.write_all(bytes).await.map_err(|_| FrameError::Closed),
+        Frame::Encoded(bytes) => send
+            .write_chunk(bytes)
+            .await
+            .map_err(|_| FrameError::Closed),
         Frame::Message(message) => {
-            let bytes = encode_message(message).ok_or(FrameError::Invalid)?;
-            send.write_all(&bytes).await.map_err(|_| FrameError::Closed)
+            let bytes = encode_message(&message).ok_or(FrameError::Invalid)?;
+            send.write_chunk(bytes)
+                .await
+                .map_err(|_| FrameError::Closed)
         }
     }
 }
@@ -414,11 +477,25 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let (pairs, _) = bytes.as_chunks::<2>();
     for pair in pairs {
-        let hi = nibble(pair[0])?;
-        let lo = nibble(pair[1])?;
-        out.push((hi << 4) | lo);
+        out.push(hex_byte(*pair)?);
     }
     Some(out)
+}
+
+pub(crate) fn unhex_exact<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let (pairs, tail) = text.as_bytes().as_chunks::<2>();
+    if pairs.len() != N || !tail.is_empty() {
+        return None;
+    }
+    let mut out = [0; N];
+    for (byte, pair) in out.iter_mut().zip(pairs) {
+        *byte = hex_byte(*pair)?;
+    }
+    Some(out)
+}
+
+fn hex_byte([hi, lo]: [u8; 2]) -> Option<u8> {
+    Some((nibble(hi)? << 4) | nibble(lo)?)
 }
 
 #[inline]
@@ -442,6 +519,26 @@ mod tests {
             .with_field("build", "a1b2c3d")
             .with_tag("beta")
             .with_tag("alpha")
+    }
+
+    #[test]
+    fn json_caps_apply_to_serialization_and_borrowed_notices_keep_the_wire_format() {
+        let hello = |app| Message::Hello {
+            proto: PROTOCOL,
+            compat: Compat::new(app),
+            name: String::new(),
+            proof: String::new(),
+        };
+        let overhead = encode_hello(&hello(String::new())).unwrap().len() - 5;
+        assert!(encode_hello(&hello("a".repeat(MAX_HELLO_JSON - overhead))).is_some());
+        let over = hello("a".repeat(MAX_HELLO_JSON - overhead + 1));
+        assert!(encode_hello(&over).is_none());
+        assert!(encode_message(&over).is_some());
+
+        let body = serde_json::json!({"message": "hello"});
+        let expected = encode_message(&Message::Notice { body: body.clone() });
+        assert_eq!(encode_notice(&body), expected);
+        assert!(encode_notice(&serde_json::Value::String("a".repeat(MAX_JSON))).is_none());
     }
 
     #[test]
