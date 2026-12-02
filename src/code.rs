@@ -157,30 +157,14 @@ impl RoomCode {
         let mut text =
             String::with_capacity(PREFIX.len() + CODE_SYMBOLS + CODE_SYMBOLS.div_ceil(GROUP));
         text.push_str(PREFIX);
-        let mut buffer = 0_u32;
-        let mut bits = 0_u32;
         let mut emitted = 0_usize;
-        for byte in raw {
-            buffer = (buffer << 8) | u32::from(byte);
-            bits += 8;
-            while bits >= 5 {
-                bits -= 5;
-                if emitted.is_multiple_of(GROUP) {
-                    text.push('-');
-                }
-                text.push(char::from(ALPHABET[((buffer >> bits) & 0x1f) as usize]));
-                emitted += 1;
-            }
-            buffer &= (1 << bits) - 1;
-        }
-        if bits > 0 {
+        for_each_base32_symbol(&raw, |symbol| {
             if emitted.is_multiple_of(GROUP) {
                 text.push('-');
             }
-            text.push(char::from(
-                ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize],
-            ));
-        }
+            text.push(char::from(symbol));
+            emitted += 1;
+        });
         text
     }
 
@@ -258,13 +242,7 @@ impl ShortCode {
     /// ASCII dashes and spaces.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        let mut symbols = [0_u8; SHORT_SYMBOLS];
-        let mut count = 0_usize;
-        for character in text.trim().chars().filter(|c| !matches!(c, '-' | ' ')) {
-            *symbols.get_mut(count)? = symbol_value(character)?;
-            count += 1;
-        }
-        (count == SHORT_SYMBOLS).then_some(Self(symbols))
+        parse_short_symbols(text.trim().chars().filter(|c| !matches!(c, '-' | ' ')))
     }
 
     /// Format as two groups of three symbols (`K7M-2QX`).
@@ -488,50 +466,41 @@ fn is_dash(character: char) -> bool {
 }
 
 fn exact_short_code(text: &str) -> Option<ShortCode> {
-    let mut symbols = [0_u8; SHORT_SYMBOLS];
-    let mut count = 0_usize;
     let text = text.trim_matches(|c: char| !c.is_alphanumeric());
-    for character in text.chars().filter(|&c| !c.is_whitespace() && !is_dash(c)) {
-        *symbols.get_mut(count)? = symbol_value(character)?;
-        count += 1;
-    }
-    (count == SHORT_SYMBOLS).then_some(ShortCode(symbols))
+    parse_short_symbols(text.chars().filter(|&c| !c.is_whitespace() && !is_dash(c)))
 }
 
 fn room_code_in(text: &str) -> Option<RoomCode> {
-    let bytes = text.as_bytes();
-    bytes
-        .windows(PREFIX.len())
-        .enumerate()
-        .find_map(|(start, prefix)| {
-            if !prefix.eq_ignore_ascii_case(PREFIX.as_bytes())
-                || text
-                    .get(..start)?
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_alphanumeric)
-            {
+    text.match_indices(['s', 'S']).find_map(|(start, _)| {
+        let end = start + PREFIX.len();
+        let prefix = text.as_bytes().get(start..end)?;
+        if !prefix.eq_ignore_ascii_case(PREFIX.as_bytes())
+            || text
+                .get(..start)?
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        {
+            return None;
+        }
+        let mut rest = text.get(end..)?.chars();
+        let mut symbols = [0_u8; CODE_SYMBOLS];
+        for symbol in &mut symbols {
+            let c = rest.find(|&c| !c.is_whitespace() && !is_dash(c))?;
+            if !c.is_ascii_alphanumeric() {
                 return None;
             }
-            let mut rest = text.get(start + PREFIX.len()..)?.chars();
-            let mut symbols = [0_u8; CODE_SYMBOLS];
-            for symbol in &mut symbols {
-                let c = rest.find(|&c| !c.is_whitespace() && !is_dash(c))?;
-                if !c.is_ascii_alphanumeric() {
-                    return None;
-                }
-                *symbol = u8::try_from(c).ok()?;
-            }
-            if rest.next().is_some_and(|c| {
-                c.is_alphanumeric()
-                    || (is_dash(c) && rest.next().is_some_and(char::is_alphanumeric))
-            }) {
-                return None;
-            }
-            let encoded = std::str::from_utf8(&symbols).ok()?;
-            let raw = base32_decode_exact::<CODE_BYTES>(encoded).ok()?;
-            RoomCode::from_bytes(&raw).ok()
-        })
+            *symbol = u8::try_from(c).ok()?;
+        }
+        if rest.next().is_some_and(|c| {
+            c.is_alphanumeric() || (is_dash(c) && rest.next().is_some_and(char::is_alphanumeric))
+        }) {
+            return None;
+        }
+        let encoded = std::str::from_utf8(&symbols).ok()?;
+        let raw = base32_decode_exact::<CODE_BYTES>(encoded).ok()?;
+        RoomCode::from_bytes(&raw).ok()
+    })
 }
 
 fn short_code_in(text: &str) -> Option<ShortCode> {
@@ -540,7 +509,7 @@ fn short_code_in(text: &str) -> Option<ShortCode> {
     let mut run_start: Option<usize> = None;
 
     for (index, character) in text.char_indices().chain([(text.len(), ' ')]) {
-        match (character.is_ascii_alphanumeric(), run_start) {
+        match (character.is_alphanumeric(), run_start) {
             (true, None) => run_start = Some(index),
             (false, Some(start)) => {
                 let current = (start, index);
@@ -553,7 +522,7 @@ fn short_code_in(text: &str) -> Option<ShortCode> {
                     && gap.chars().all(|c| c == ' ' || is_dash(c))
                     && let (Some(left), Some(right)) =
                         (text.get(p_start..p_end), text.get(current.0..current.1))
-                    && let Some(short) = parse_pair(left, right)
+                    && let Some(short) = parse_short_symbols(left.chars().chain(right.chars()))
                 {
                     return Some(short);
                 }
@@ -565,10 +534,10 @@ fn short_code_in(text: &str) -> Option<ShortCode> {
     None
 }
 
-fn parse_pair(left: &str, right: &str) -> Option<ShortCode> {
+fn parse_short_symbols(input: impl Iterator<Item = char>) -> Option<ShortCode> {
     let mut symbols = [0_u8; SHORT_SYMBOLS];
     let mut count = 0_usize;
-    for character in left.chars().chain(right.chars()) {
+    for character in input {
         *symbols.get_mut(count)? = symbol_value(character)?;
         count += 1;
     }
@@ -587,22 +556,24 @@ fn crc16(bytes: &[u8]) -> u16 {
 
 fn base32_encode(bytes: &[u8]) -> String {
     let mut text = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    for_each_base32_symbol(bytes, |symbol| text.push(char::from(symbol)));
+    text
+}
+
+fn for_each_base32_symbol(bytes: &[u8], mut emit: impl FnMut(u8)) {
     let (mut buffer, mut bits) = (0_u32, 0_u32);
     for &byte in bytes {
         buffer = (buffer << 8) | u32::from(byte);
         bits += 8;
         while bits >= 5 {
             bits -= 5;
-            text.push(char::from(ALPHABET[((buffer >> bits) & 0x1f) as usize]));
+            emit(ALPHABET[((buffer >> bits) & 0x1f) as usize]);
         }
         buffer &= (1 << bits) - 1;
     }
     if bits > 0 {
-        text.push(char::from(
-            ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize],
-        ));
+        emit(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize]);
     }
-    text
 }
 
 /// Decode exactly `N` bytes of Crockford base32 onto the stack; trailing pad bits must be zero.
@@ -610,8 +581,8 @@ fn base32_decode_exact<const N: usize>(text: &str) -> Result<[u8; N], CodeError>
     let max_symbols = (N * 8).div_ceil(5);
     let mut out = [0_u8; N];
     let (mut buffer, mut bits, mut written, mut symbols) = (0_u32, 0_u32, 0_usize, 0_usize);
-    for character in text.chars().filter(|c| !matches!(c, '-' | ' ')) {
-        let value = symbol_value(character).ok_or(CodeError::Symbol)?;
+    for byte in text.bytes().filter(|c| !matches!(c, b'-' | b' ')) {
+        let value = symbol_byte(byte).ok_or(CodeError::Symbol)?;
         symbols += 1;
         if symbols > max_symbols {
             return Err(CodeError::Length);
@@ -637,8 +608,12 @@ fn base32_decode_exact<const N: usize>(text: &str) -> Result<[u8; N], CodeError>
 
 #[inline]
 fn symbol_value(character: char) -> Option<u8> {
-    let byte = u32::from(character);
-    let value = *DECODE_TABLE.get(usize::try_from(byte).ok()?)?;
+    symbol_byte(u8::try_from(character).ok()?)
+}
+
+#[inline]
+fn symbol_byte(byte: u8) -> Option<u8> {
+    let value = *DECODE_TABLE.get(usize::from(byte))?;
     (value != 0xFF).then_some(value)
 }
 
@@ -901,6 +876,24 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig {
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x0053_484f_5254),
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn pasted_short_codes_require_unicode_word_boundaries(
+            adjacent in prop::sample::select(vec!['é', '中', '９']),
+            left in any::<bool>(),
+        ) {
+            let input = if left {
+                format!("Join {adjacent}K7M-2QX!")
+            } else {
+                format!("Join K7M-2QX{adjacent}!")
+            };
+            prop_assert_eq!(find_code(&input), None);
+        }
+
         #[test]
         fn room_code_round_trips_any_host_and_secret(
             host in any::<[u8; PEER_ID_LEN]>(),
