@@ -4,9 +4,9 @@
 [![docs.rs](https://img.shields.io/docsrs/shortroom)](https://docs.rs/shortroom)
 [![CI](https://github.com/peakoshi/shortroom/actions/workflows/ci.yml/badge.svg)](https://github.com/peakoshi/shortroom/actions/workflows/ci.yml)
 
-Short-code P2P QUIC rooms over [iroh](https://crates.io/crates/iroh).
+Host-routed P2P QUIC game rooms over [iroh](https://crates.io/crates/iroh) with short join codes and version-gated admission.
 
-A host opens a room and hands out either a full Crockford base32 room code (`SR1-...`) or a six-symbol short code (`K7M-2QX`) published as a sealed pkarr TXT record. Guests resolve the code, prove possession of the room secret in constant time, pass an application compatibility check, and exchange authenticated datagrams and JSON control requests in a host-centered star topology.
+A host opens a room and hands out either a full Crockford base32 room code (`SR1-...`) or a six-symbol short code (`K7M-2QX`) published as a sealed pkarr TXT record. Guests connect to the host (not directly to every other guest), prove possession of the room secret in constant time, pass an application compatibility check, and exchange authenticated datagrams and JSON control requests through the host-centered star topology.
 
 - Safe Rust only (`#![forbid(unsafe_code)]`).
 - Sealed short codes: 1,000,000-round PBKDF2-HMAC-SHA256 + fresh 256-bit salt + HKDF-SHA256 + ChaCha20-Poly1305 AEAD, published as signed pkarr TXT records.
@@ -14,7 +14,11 @@ A host opens a room and hands out either a full Crockford base32 room code (`SR1
 - Reconnect slot reservation, stale-connection replacement, kick/ban enforcement, and generation-scoped JSON request/reply (`RequestToken`).
 - Synchronous blocking facade owning a bounded background Tokio runtime, usable from game loops or ordinary threads without an outer async runtime.
 
-## Usage
+## Usage (offline loopback example)
+
+The snippet below runs two local nodes over loopback with relays disabled and an
+offline `MemoryStore` so you can verify room admission and datagram delivery
+without internet access.
 
 ```toml
 [dependencies]
