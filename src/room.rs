@@ -159,10 +159,12 @@ pub enum HostEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum End {
+    /// This guest dropped or left its room.
     Left,
     Kicked(String),
     Replaced,
     HostClosed,
+    /// The connection failed, or either side closed it over an invalid frame.
     Lost,
 }
 
@@ -1886,6 +1888,15 @@ impl HostRoom {
     }
 
     #[cfg(test)]
+    pub(crate) fn send_message(&self, slot: u8, message: Message) -> bool {
+        self.shared
+            .lock()
+            .members
+            .get(&slot)
+            .is_some_and(|member| member.control.try_send(Frame::Message(message)).is_ok())
+    }
+
+    #[cfg(test)]
     pub(crate) fn reserved_len(&self) -> usize {
         self.shared.lock().reserved.len()
     }
@@ -2086,11 +2097,12 @@ async fn run_guest(
             code if code == u64::from(close::ROOM_CLOSED) => End::HostClosed,
             _ => End::Lost,
         },
-        Some(ConnectionError::LocallyClosed) => End::Left,
         None => {
             connection.close(close::BYE.into(), b"stopped");
             End::Lost
         }
+        // Dropping `GuestRoom` records `Left` before it closes, so a local close that gets here
+        // without one is this guest rejecting an invalid frame.
         Some(_) => End::Lost,
     };
     shared.end(end);

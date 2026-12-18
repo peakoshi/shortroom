@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::code::{self, MemoryStore, RoomCode};
-use crate::control::{self, Compat, MAX_JSON, Refusal};
+use crate::control::{self, Compat, MAX_JSON, Message, Refusal};
 use crate::room::{
     BROADCAST, CountsSnapshot, Datagram, End, GuestEvent, GuestRoom, HOST_SLOT, Hello, HostConfig,
     HostEvent, HostRoom, JoinError, JoinOptions, MAX_SLOTS, Node, NodeOptions, ROOM_BIND_TIMEOUT,
@@ -764,6 +764,26 @@ fn oversized_json_messages_are_rejected_without_disconnecting_guests() {
     assert!(!room.reply(&req, huge));
     assert!(room.reply(&req, json!({"ok": true})));
     assert_eq!(call.join().unwrap().unwrap(), json!({"ok": true}));
+}
+
+#[test]
+fn invalid_host_frame_ends_the_guest_room_as_lost() {
+    let host_node = node(None);
+    let room = host(&host_node, 2);
+    let guest = join(&node(None), &room, &host_node, "A");
+    let slot = joined(&room);
+
+    // Only guests send requests, so the guest closes the connection on this frame.
+    assert!(room.send_message(
+        slot,
+        Message::Request {
+            id: 1,
+            body: json!(null),
+        },
+    ));
+    assert_eq!(ended(&guest), End::Lost);
+    assert_eq!(guest.ended(), Some(End::Lost));
+    left(&room, slot);
 }
 
 #[test]
