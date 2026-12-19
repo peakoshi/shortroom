@@ -1,8 +1,13 @@
 # Changelog
 
-## 0.1.2
+## 0.1.2 - 2026-12-19
 
 - A guest that closes its connection because the host sent an invalid frame now ends with `End::Lost`. It used to report `End::Left`, as if the guest had left the room.
+
+## 0.1.1 - 2026-12-18
+
+- Respect Unicode character boundaries when reading pasted short codes.
+- Bound room queues and tighten checks on admission frames.
 
 ## 0.1.0
 
