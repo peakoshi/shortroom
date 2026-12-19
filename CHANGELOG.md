@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - A guest that closes its connection because the host sent an invalid frame now ends with `End::Lost`. It used to report `End::Left`, as if the guest had left the room.
 
